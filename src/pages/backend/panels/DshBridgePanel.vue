@@ -7,6 +7,7 @@ import {
   listDshIdentities,
   saveDshIdentity,
   probeDshBridge,
+  reloginDshWeb,
   searchDshCatalog,
   type DshCastDetectResult,
   type DshCatalogEntry,
@@ -40,6 +41,8 @@ import { computed, ref, watch } from 'vue';
 const inUse = computed(() => settings.defaultBackend === 'dshbridge');
 
 const testing = ref(false);
+/** 「重新登录」的进行中标志（与 testing 分开：它是一个动作，不是一次探活）。 */
+const relogging = ref(false);
 const health = ref<DshHealth | null>(null);
 
 function errorMessage(error: unknown): string {
@@ -80,6 +83,34 @@ async function onTestConnection(): Promise<void> {
     toastr.error(errorMessage(error), 'DSH 写手 · 连接失败');
   } finally {
     testing.value = false;
+  }
+}
+
+/**
+ * 「重新登录」：拿当前令牌强制再换一次登录 Cookie，然后照常探活。
+ *
+ * 为什么要这个按钮：DSH 的登录 Cookie 是 HttpOnly，页面 JS **删不掉**它 ——
+ * document.cookie 看不见它，写同名只会多出一个非 HttpOnly 的同名 cookie（服务端会读到两个值）。
+ * 能做的只有「覆盖」：再走一次 `GET /?token=`，DSH 用同一个名字重新签发。
+ * 所以「重置登录态」在这里等于「重新签发一次」，既不需要、也不可能去删。
+ *
+ * 探活结果才是真答案：no-cors 的握手响应是 opaque，读不到状态码。
+ */
+async function onRelogin(): Promise<void> {
+  if (relogging.value || testing.value) return;
+  relogging.value = true;
+  health.value = null;
+  try {
+    const sent = await reloginDshWeb(effectiveDshBridge());
+    if (!sent) {
+      toastr.info('先填「Web 登录令牌」，或把整条带 ?token= 的地址粘进「桥接地址」', '柏宝绘');
+      return;
+    }
+    await onTestConnection();
+  } catch (error) {
+    toastr.error(errorMessage(error), 'DSH 写手 · 重新登录失败');
+  } finally {
+    relogging.value = false;
   }
 }
 
@@ -508,6 +539,10 @@ async function probeCast(): Promise<void> {
             DSH 对整站做鉴权时必填：柏宝绘拿它换一次登录 Cookie（HttpOnly，之后由浏览器代发）。
             <b>DSH 每次重启都会换新令牌</b>，失效了把新地址重新粘一次即可。
           </p>
+          <p class="bbi-field-hint">
+            Cookie 是 HttpOnly，柏宝绘<b>删不掉</b>它，只能覆盖：换了 DSH、换了地址、或想强制重来，
+            点下面的<b>重新登录</b>，用当前令牌重新签发一次（等价于在地址栏开一遍 <code>/?token=…</code>）。
+          </p>
           <p v-if="dshSameOrigin === false" class="bbi-field-hint dsh-auth-warn">
             酒馆开在 <b>{{ pageOrigin }}</b>，桥接在 <b>{{ dshOriginText }}</b> —— <b>不同源</b>。
             DSH 的同源围栏会直接拒掉跨源请求（浏览器里表现为 403 或「Failed to fetch」），
@@ -606,6 +641,10 @@ async function probeCast(): Promise<void> {
           <button class="bbi-btn" type="button" :disabled="testing" @click="onTestConnection">
             <Icon name="plug" />
             {{ testing ? '连接中…' : '测试连接' }}
+          </button>
+          <button class="bbi-btn" type="button" :disabled="testing || relogging" @click="onRelogin">
+            <Icon name="refresh" />
+            {{ relogging ? '登录中…' : '重新登录' }}
           </button>
         </div>
 

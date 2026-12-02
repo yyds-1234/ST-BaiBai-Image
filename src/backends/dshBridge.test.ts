@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { detectDshCast, generateDshImage, getDshIdentity, listDshIdentities, probeDshBridge, saveDshIdentity, searchDshCatalog, type DshBridgeConn } from '@/backends/dshBridge';
+import { detectDshCast, generateDshImage, getDshIdentity, listDshIdentities, probeDshBridge, reloginDshWeb, saveDshIdentity, searchDshCatalog, type DshBridgeConn } from '@/backends/dshBridge';
 
 /**
  * DSH 桥接后端的契约（见 docs/DSH-BRIDGE-PROTOCOL.md v2）：
@@ -835,5 +835,29 @@ describe('DSH Web 登录令牌（?token= 换 Cookie）', () => {
     expect(error.message).not.toContain('内部异常');
     // 围栏不是鉴权：换 Cookie 毫无用处，别白打一次握手
     expect(fetchMock.mock.calls.filter(call => String(call[0]).includes('?token=')).length).toBe(0);
+  });
+  it('reloginDshWeb：没有 401 也强制换一次（面板的「重新登录」）', async () => {
+    fetchMock.mockResolvedValue(new Response(null, { status: 303 }));
+
+    await expect(reloginDshWeb(conn({ webToken: 'wt-relogin' }))).resolves.toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect((fetchMock.mock.calls[0] as [string, RequestInit])[0]).toBe('http://127.0.0.1:3080/?token=wt-relogin');
+
+    // 没令牌就什么也做不了（Cookie 本身也删不掉，只能覆盖）
+    await expect(reloginDshWeb(conn())).resolves.toBe(false);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('reloginDshWeb 会清掉握手冷却（否则点了按钮像没反应）', async () => {
+    fetchMock.mockResolvedValue(new Response('dsh web authentication required', { status: 401 }));
+    const target = conn({ webToken: 'wt-cool' });
+
+    await probeDshBridge(target).catch(() => undefined); // 401 → 握手一次，冷却记上
+    const before = fetchMock.mock.calls.length;
+
+    await reloginDshWeb(target);
+    const calls = fetchMock.mock.calls as [string, RequestInit][];
+    expect(calls.length - before).toBe(1);
+    expect(calls[calls.length - 1][0]).toBe('http://127.0.0.1:3080/?token=wt-cool');
   });
 });

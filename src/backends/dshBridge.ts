@@ -454,6 +454,24 @@ async function dshFetch(
   return send();
 }
 
+/**
+ * 强制用当前令牌重新换一次 Cookie（面板的「重新登录」）。
+ *
+ * 为什么是「覆盖」而不是「删除」：那个 Cookie 是 HttpOnly，页面 JS **删不掉**它 ——
+ * `document.cookie` 看不见它，写同名只会多出一个非 HttpOnly 的同名 cookie（更糟：服务端会读到两个值）。
+ * 能做的只有再走一次 `GET /?token=`：DSH 用同一个名字、同一个 path 重新签发，旧的自然被顶掉。
+ *
+ * 顺带清掉 30s 冷却 —— 否则用户点了按钮会被冷却静默挡回，看起来像「按钮没反应」。
+ *
+ * @returns 真的发出了握手请求就是 true；没配令牌就是 false。成没成由调用方随后的探活回答。
+ */
+export async function reloginDshWeb(conn: DshBridgeConn, signal?: AbortSignal): Promise<boolean> {
+  const webToken = (conn.webToken ?? '').trim();
+  if (!webToken) return false;
+  loginAttempts.delete(`${dshOrigin(conn.url)}|${webToken}`);
+  return loginDshWeb(conn.url, webToken, signal);
+}
+
 /** 是不是我们自己抛的协议错误（带 code）。用来把「fetch 在网络层就失败」与「业务失败」分开。 */
 function isDshError(error: unknown): boolean {
   const code = (error as { code?: unknown } | null)?.code;

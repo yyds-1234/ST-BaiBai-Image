@@ -13,3 +13,4 @@ AGENTS.md
 data/
 .tmp-build/
 .tmp/
+__tmp_*
