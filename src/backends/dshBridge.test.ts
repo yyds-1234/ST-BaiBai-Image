@@ -748,3 +748,87 @@ describe('searchDshCatalog（动漫表检索，动漫线的映射来源）', () 
     expect(error.message).toContain('只能选档案');
   });
 });
+
+/**
+ * DSH Web 整站鉴权（`http://主机:3080/?token=…`）：桥接路由被 DSH 的登录 Cookie 挡在后面。
+ *
+ * 这一组测的是「柏宝绘怎么过那道门」——四条契约，少一条用户就只能看到「连不上」：
+ * ① 有 Web 令牌 → 请求带 credentials:'include'（浏览器才会补 Cookie）；
+ * ② 401 → 用令牌换一次 Cookie，再重试同一条请求；
+ * ③ 没有令牌 → 不带凭据（老 DSH 没这道门，凭空加凭据会被浏览器判成 CORS 失败）；
+ * ④ 换完仍 401 → 报错必须说清「令牌随重启变 / 必须同站 / 插件要有 allow-credentials」。
+ */
+describe('DSH Web 登录令牌（?token= 换 Cookie）', () => {
+  const authenticated = (): Response => new Response('dsh web authentication required', { status: 401 });
+  const handshake = (): Response => new Response(null, { status: 303 });
+  const health = (): Response =>
+    jsonResponse(200, {
+      ok: true,
+      protocol: 2,
+      version: '2.36.0',
+      llm: { available: true },
+      configSets: ['moss-real'],
+      defaultConfigSet: 'moss-real',
+    });
+
+  it('401 后拿令牌换 Cookie，再带凭据重试同一条请求', async () => {
+    fetchMock.mockResolvedValueOnce(authenticated()).mockResolvedValueOnce(handshake()).mockResolvedValueOnce(health());
+
+    const result = await probeDshBridge(conn({ webToken: 'wt-retry' }));
+
+    expect(result.ok).toBe(true);
+    const calls = fetchMock.mock.calls as [string, RequestInit][];
+    expect(calls[0][0]).toBe('http://127.0.0.1:3080/story-image-bridge/health');
+    expect(calls[0][1].credentials).toBe('include');
+    // 换 Cookie 走站点根 + ?token=（DSH 只在 GET / 上认这个参数）
+    expect(calls[1][0]).toBe('http://127.0.0.1:3080/?token=wt-retry');
+    expect(calls[1][1]).toMatchObject({ mode: 'no-cors', credentials: 'include' });
+    // 重试仍是原来那条桥接请求
+    expect(calls[2][0]).toBe('http://127.0.0.1:3080/story-image-bridge/health');
+    expect(calls[2][1].credentials).toBe('include');
+  });
+
+  it('没配 Web 令牌时不带凭据，也不去换 Cookie', async () => {
+    fetchMock.mockResolvedValue(authenticated());
+
+    const error = (await probeDshBridge(conn()).catch(e => e)) as Error & { code?: string };
+
+    expect(error.code).toBe('UNAUTHORIZED');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const init = (fetchMock.mock.calls[0] as [string, RequestInit])[1];
+    expect(init.credentials).toBeUndefined();
+    // 没令牌时的处置：告诉他去粘那条带 ?token= 的地址
+    expect(error.message).toContain('粘进「桥接地址」');
+  });
+
+  it('换完仍 401：报错说清三条原因，且冷却期内不再重复握手', async () => {
+    fetchMock.mockResolvedValue(authenticated());
+    const token = 'wt-stale-9f2c';
+    const stale = conn({ webToken: token });
+
+    const error = (await probeDshBridge(stale).catch(e => e)) as Error & { code?: string };
+    expect(error.code).toBe('UNAUTHORIZED');
+    expect(error.message).toContain('DSH 每次启动都会换一个新的启动令牌');
+    expect(error.message).toContain('SameSite=Strict');
+    expect(error.message).toContain('access-control-allow-credentials');
+    expect(fetchMock.mock.calls.filter(call => String(call[0]).includes('?token=')).length).toBe(1);
+
+    // 同一份令牌第二次探活：401 直接报错，不再打一次握手（否则轮询会变成握手风暴）
+    const before = fetchMock.mock.calls.length;
+    await probeDshBridge(stale).catch(() => undefined);
+    expect(fetchMock.mock.calls.length - before).toBe(1);
+  });
+
+  it('403 = 同源围栏：报「来源被拒」而不是「内部异常」，且不去换 Cookie', async () => {
+    fetchMock.mockResolvedValue(new Response('forbidden', { status: 403 }));
+
+    const error = (await probeDshBridge(conn({ webToken: 'wt-403' })).catch(e => e)) as
+      & Error & { code?: string };
+
+    expect(error.code).toBe('UNAUTHORIZED');
+    expect(error.message).toContain('同源围栏');
+    expect(error.message).not.toContain('内部异常');
+    // 围栏不是鉴权：换 Cookie 毫无用处，别白打一次握手
+    expect(fetchMock.mock.calls.filter(call => String(call[0]).includes('?token=')).length).toBe(0);
+  });
+});

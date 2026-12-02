@@ -1,5 +1,6 @@
 import type { ComfyImageResult } from '@/backends/comfyui';
 import type { Orientation } from '@/backends/size';
+import { dshForbiddenHint, dshOrigin, dshUnauthorizedHint, loginDshWeb } from '@/backends/dshWebAuth';
 
 /**
  * DSH 写手后端:把画面占位交给本机 DSH 的 dsh-story-image 插件,由它写成品画面串并出图。
@@ -30,6 +31,17 @@ export interface DshBridgeConn {
   url: string;
   /** 可选令牌,非空时随请求发 x-bbi-token(DSH 侧启用令牌校验时必填)。 */
   token: string;
+  /**
+   * DSH Web 的登录令牌 —— 从 `http://<host>:3080/?token=<令牌>` 里拆出来的那一段。
+   *
+   * 与上面的 `token` 是**两种完全不同的凭据**:`token` 是桥接自己的 `x-bbi-token`(可选,
+   * 由插件的 bridge.token 决定);这一格是 DSH Web 整站鉴权用的**进程启动令牌**,它不能当请求头发,
+   * 只能拿去换一次登录 Cookie(HttpOnly,浏览器代发)。
+   *
+   * 非空即视为「这条连接需要 DSH 的登录态」:所有请求带 `credentials:'include'`,
+   * 401 时先用它换 Cookie 再重试。机制与限制见 backends/dshWebAuth.ts 的模块注释。
+   */
+  webToken?: string;
   /** 单次请求超时。ComfyUI 出图本身几十秒,给足;超时按 COMFY_UNAVAILABLE 处理。 */
   timeoutMs: number;
   /** 配置集 id;空串 = 用 DSH 侧的默认配置集。 */
@@ -395,6 +407,53 @@ function headers(conn: DshBridgeConn): Record<string, string> {
   return out;
 }
 
+/** 登录尝试的冷却:同一条连接 30s 内只换一次 Cookie,免得 401 时每次轮询都打一次握手。 */
+const loginAttempts = new Map<string, number>();
+const LOGIN_COOLDOWN_MS = 30_000;
+
+/**
+ * 所有桥接请求的唯一出口。做两件 fetch 本身不做的事:
+ *
+ * 1. **带凭据**:配了 Web 登录令牌(`webToken`)的连接一律 `credentials:'include'`,
+ *    由浏览器自动补 DSH 的登录 Cookie —— 那个 Cookie 是 HttpOnly 的,JS 读不到,
+ *    也写不进 `Cookie` 头(forbidden header),只能让浏览器代发。
+ *    没配令牌时保持默认(same-origin):没有整站鉴权的 DSH 平白加凭据,只会让那些
+ *    没回 `access-control-allow-credentials` 的老插件被浏览器判成 CORS 失败。
+ *
+ * 2. **401 自愈**:Cookie 过期(30 天)或 DSH 重启换了启动令牌之后,第一次请求会 401;
+ *    此时拿手里的令牌换一次 Cookie 再重试一次 —— 用户不必知道「Cookie 过期」这回事。
+ *    重试仍 401 就把响应原样交回,由 failureFrom 拼出「怎么改」的话(见 dshUnauthorizedHint)。
+ */
+async function dshFetch(
+  conn: DshBridgeConn,
+  url: string,
+  init: RequestInit,
+  signal?: AbortSignal,
+): Promise<Response> {
+  const webToken = (conn.webToken ?? '').trim();
+  const send = (): Promise<Response> =>
+    fetch(url, {
+      ...init,
+      // 取消/超时要真的断到 fetch 上:少了这一句,上面 linkSignals 的超时只会让调用方提前报错,
+      // 底层请求还会一直挂着(测试里的「POST 挂住不返回」与用户点的取消都靠它)。
+      ...(signal ? { signal } : {}),
+      ...(webToken ? { credentials: 'include' as RequestCredentials } : {}),
+    });
+  const first = await send();
+  if (first.status !== 401 || !webToken) return first;
+  const key = `${dshOrigin(conn.url)}|${webToken}`;
+  if (Date.now() - (loginAttempts.get(key) ?? 0) < LOGIN_COOLDOWN_MS) return first;
+  loginAttempts.set(key, Date.now());
+  try {
+    await loginDshWeb(conn.url, webToken, signal);
+  } catch (error) {
+    // 取消要原样抛(调用方靠 name 分辨「用户点了取消」);握手失败本身不在这里报 ——
+    // 重试那一次请求的 401 才是准确答案(no-cors 的响应是 opaque,读不到成败)。
+    if ((error as { name?: string } | null)?.name === 'AbortError') throw error;
+  }
+  return send();
+}
+
 /**
  * 合并「外部取消」与「本次超时」。
  *
@@ -440,18 +499,33 @@ function linkSignals(
   };
 }
 
-/** 把一次失败响应折成带 code 的 Error。body 不是 JSON 时按 HTTP 状态兜底。 */
-function failureFrom(status: number, body: unknown): Error {
+/**
+ * 把一次失败响应折成带 code 的 Error。body 不是 JSON 时按 HTTP 状态兜底。
+ *
+ * `conn` 只给 401 用:DSH Web 那层拦下来时回的是 text/plain(读不出 code / error),
+ * 这种情况下唯一有用的是「令牌怎么换 Cookie、为什么换不到」那段话。
+ */
+function failureFrom(status: number, body: unknown, conn?: DshBridgeConn): Error {
   const raw = (body ?? {}) as { code?: unknown; error?: unknown };
   const code =
     typeof raw.code === 'string' && raw.code in DEFAULT_ERRORS
       ? (raw.code as DshErrorCode)
-      : status === 401
+      : status === 401 || status === 403
         ? 'UNAUTHORIZED'
         : 'INTERNAL';
   const detail = typeof raw.error === 'string' ? raw.error.trim() : '';
+  const pageOrigin = typeof location === 'undefined' ? '' : location.origin;
+  const pageHost = typeof location === 'undefined' ? '' : location.hostname;
+  const fallback =
+    // 403 是「同源围栏」拒的（有登录态也不让进），401 是「没有登录态」—— 两句话必须分开，
+    // 否则用户会一直去重填令牌（实测踩过：403 被报成「令牌不对」）。
+    status === 403 && conn
+      ? dshForbiddenHint({ url: conn.url, webToken: conn.webToken ?? '', bridgeToken: conn.token, pageOrigin, pageHost })
+      : code === 'UNAUTHORIZED' && status === 401 && conn
+        ? dshUnauthorizedHint({ url: conn.url, webToken: conn.webToken ?? '', bridgeToken: conn.token, pageOrigin, pageHost })
+        : `${DEFAULT_ERRORS[code]} (HTTP ${status})`;
   // 服务端给了人话就用它(它比本地的通用文案清楚得多),否则用本地兜底文案
-  return dshError(code, detail || `${DEFAULT_ERRORS[code]} (HTTP ${status})`);
+  return dshError(code, detail || fallback);
 }
 
 async function readJson(response: Response): Promise<unknown> {
@@ -470,11 +544,7 @@ export async function probeDshBridge(conn: DshBridgeConn, signal?: AbortSignal):
   const linked = linkSignals(probeTimeout, signal);
   let response: Response;
   try {
-    response = await fetch(endpoint(conn.url, 'health'), {
-      method: 'GET',
-      headers: headers(conn),
-      signal: linked.signal,
-    });
+    response = await dshFetch(conn, endpoint(conn.url, 'health'), { method: 'GET', headers: headers(conn) }, linked.signal);
   } catch (error) {
     const why = linked.reason();
     if (why === 'abort') throw error;
@@ -482,7 +552,7 @@ export async function probeDshBridge(conn: DshBridgeConn, signal?: AbortSignal):
   }
   linked.reason();
   const body = (await readJson(response)) as Record<string, unknown> | null;
-  if (!response.ok || !body || body.ok === false) throw failureFrom(response.status, body);
+  if (!response.ok || !body || body.ok === false) throw failureFrom(response.status, body, conn);
   const llm = (body.llm ?? {}) as { available?: unknown };
   const configSets = Array.isArray(body.configSets)
     ? body.configSets.filter((x): x is string => typeof x === 'string')
@@ -526,7 +596,7 @@ async function getSelectorJson(
   const linked = linkSignals(timeout, signal);
   let response: Response;
   try {
-    response = await fetch(endpoint(conn.url, path), { method: 'GET', headers: headers(conn), signal: linked.signal });
+    response = await dshFetch(conn, endpoint(conn.url, path), { method: 'GET', headers: headers(conn) }, linked.signal);
   } catch (error) {
     const why = linked.reason();
     if (why === 'abort') throw error;
@@ -542,7 +612,7 @@ async function getSelectorJson(
     );
   }
   const body = (await readJson(response)) as Record<string, unknown> | null;
-  if (!response.ok || !body || body.ok === false) throw failureFrom(response.status, body);
+  if (!response.ok || !body || body.ok === false) throw failureFrom(response.status, body, conn);
   return body;
 }
 
@@ -624,7 +694,7 @@ async function shortRequest(
   linked.reason();
   const body = result.json;
   // 404 在这里的含义是「没有这份档案」(路由本身是有的),原样翻错,别套用「插件太旧」那句话。
-  if (result.status >= 400 || !body || body.ok === false) throw failureFrom(result.status, body);
+  if (result.status >= 400 || !body || body.ok === false) throw failureFrom(result.status, body, conn);
   return body;
 }
 
@@ -784,12 +854,12 @@ async function postShortJson(
   const linked = linkSignals(timeout, signal);
   let response: Response;
   try {
-    response = await fetch(endpoint(conn.url, path), {
-      method: 'POST',
-      headers: headers(conn),
-      body: JSON.stringify(payload),
-      signal: linked.signal,
-    });
+    response = await dshFetch(
+      conn,
+      endpoint(conn.url, path),
+      { method: 'POST', headers: headers(conn), body: JSON.stringify(payload) },
+      linked.signal,
+    );
   } catch (error) {
     const why = linked.reason();
     if (why === 'abort') throw error;
@@ -804,7 +874,7 @@ async function postShortJson(
     );
   }
   const body = (await readJson(response)) as Record<string, unknown> | null;
-  if (!response.ok || !body || body.ok === false) throw failureFrom(response.status, body);
+  if (!response.ok || !body || body.ok === false) throw failureFrom(response.status, body, conn);
   return body;
 }
 
@@ -864,7 +934,7 @@ export async function generateDshImage(
     progress.onStage?.('queue', 'DSH 入队');
     const accepted = await postJson(endpoint(conn.url, 'generate'), payload, linked.signal, conn);
     if (accepted.status !== 202 && accepted.status !== 200) {
-      throw failureFrom(accepted.status, accepted.json);
+      throw failureFrom(accepted.status, accepted.json, conn);
     }
     jobId = typeof accepted.json?.jobId === 'string' ? accepted.json.jobId : '';
     if (!jobId) throw dshError('INTERNAL', 'DSH 没有回 jobId（协议 v2 要求 202 带 jobId）');
@@ -882,7 +952,7 @@ export async function generateDshImage(
         throw dshError('NO_SUCH_JOB', 'DSH 找不到这个任务（可能已过保留期，或 DSH 重启了）');
       }
       if (polled.status !== 200 || polled.json?.ok !== true) {
-        throw failureFrom(polled.status, polled.json);
+        throw failureFrom(polled.status, polled.json, conn);
       }
       const status = polled.json.status as DshJobStatus;
       if (status !== lastStatus) {
@@ -1075,19 +1145,18 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
 
 /** POST JSON，永不自己抛网络错误（统一折成 { status:0 }，由调用方判超时/失败）。 */
 async function postJson(url: string, body: unknown, signal: AbortSignal, conn: DshBridgeConn): Promise<{ status: number; json?: Record<string, unknown> }> {
-  const response = await fetch(url, {
+  const response = await dshFetch(conn, url, {
     method: 'POST',
     headers: headers(conn),
     body: JSON.stringify(body),
-    signal,
-  });
+  }, signal);
   const parsed = await readJson(response);
   return { status: response.status, json: (parsed ?? undefined) as Record<string, unknown> | undefined };
 }
 
 /** GET JSON（同上）。 */
 async function getJson(url: string, signal: AbortSignal, conn: DshBridgeConn): Promise<{ status: number; json?: Record<string, unknown> }> {
-  const response = await fetch(url, { method: 'GET', headers: headers(conn), signal });
+  const response = await dshFetch(conn, url, { method: 'GET', headers: headers(conn) }, signal);
   const parsed = await readJson(response);
   return { status: response.status, json: (parsed ?? undefined) as Record<string, unknown> | undefined };
 }
@@ -1096,4 +1165,3 @@ async function getJson(url: string, signal: AbortSignal, conn: DshBridgeConn): P
 function isDshErrorCode(value: string): value is DshErrorCode {
   return value in DEFAULT_ERRORS;
 }
-

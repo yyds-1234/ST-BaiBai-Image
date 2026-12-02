@@ -53,6 +53,8 @@ describe('老配置升级', () => {
     expect(settings.dshBridge).toEqual({
       url: 'http://127.0.0.1:3080/story-image-bridge',
       token: '',
+      // 空 = 这条连接不需要 DSH Web 的登录态（没有整站鉴权的 DSH 照样能直连）
+      webToken: '',
       timeoutMs: 180000,
       configSet: '',
       count: 1,
@@ -121,6 +123,8 @@ describe('dshBridge 逐字段兜底', () => {
     expect(settings.dshBridge).toEqual({
       url: 'http://192.168.1.9:3080/story-image-bridge',
       token: 'tk',
+      // 老存档没有这一格（Web 登录令牌是后加的）→ 落到空串 = 不做 DSH Web 登录
+      webToken: '',
       timeoutMs: 240000,
       configSet: 'anime-ob',
       count: 3,
@@ -190,6 +194,7 @@ describe('dshBridge 逐字段兜底', () => {
     expect(settings.dshBridge).toEqual({
       url: 'http://127.0.0.1:3080/story-image-bridge',
       token: '',
+      webToken: '',
       timeoutMs: 180000,
       configSet: '',
       count: 1,

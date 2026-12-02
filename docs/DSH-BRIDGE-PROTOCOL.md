@@ -25,13 +25,60 @@
 
 **v2 的异步化就是为了让前三种（尤其第三种）都能稳定工作。**
 
+> **2026-12-02 起多了一条例：DSH Web 对整站做鉴权，且有一道同源围栏。**
+> 浏览器里的柏宝绘**不能**直连另一个端口的 DSH（哪怕 Cookie、CORS 都配好）——
+> `packages/client/connection/src/api-request-trust.ts` 要求 `Origin` 与本机 authority 完全相同，
+> 端口不同就是两个源，直接 403。可行的部署只有两种：**同源反代**（仓库 `tools/dsh-same-origin-proxy.mjs`）
+> 或**由酒馆服务端代发**。详见 §1.1。
+
 ## 1. 通用
 
 - 请求头：`content-type: application/json`；若启用了令牌，另带 `x-bbi-token: <token>`。
+- 若这条 DSH 开了 Web 整站鉴权，还要先拿登录令牌换一次 **Cookie**（§1.1）——`x-bbi-token` 与它是两回事。
 - 跨源：DSH 侧每条响应都带 CORS（`access-control-allow-origin` 回显 `Origin`，`vary: origin`，
   允许 `content-type, x-bbi-token`，方法 `GET, POST, OPTIONS`），`OPTIONS` 直接 204 空体。
 - 所有响应都是 JSON 对象，顶层必有 `ok` 布尔。
 - 失败：非 2xx + `{ ok: false, code, error }`。`code` 见 §5。
+
+### 1.1 认证（Web 登录令牌 `?token=`）
+
+DSH Web 现在对**整站**做鉴权：除「`GET /` 且带一个合法 `?token=`」这一次握手外，
+任何路径都必须带 `dsh-auth-<authority 的 sha256>` 这个 HttpOnly Cookie，
+否则 401 `dsh web authentication required`。桥接路由也在这道门后面。
+
+柏宝绘的做法（代码：`src/backends/dshWebAuth.ts`）：
+
+1. **地址就是一整条**。用户把 `dsh web` 打印的 `http://<主机>:<端口>/?token=<令牌>`
+   整条粘进「桥接地址」，柏宝绘自动拆成「基址（补 `/story-image-bridge`）+ 令牌」。
+   面板里另有一格「Web 登录令牌」，两者等价（显式填的优先）。
+2. **令牌换 Cookie**：请求 401 且手里有令牌时，先 `GET {origin}/?token=<令牌>`（`mode: no-cors`、
+   `credentials: include`）让浏览器把 `Set-Cookie` 收进 jar，然后**重试原请求一次**。
+   同一条连接 30s 内只换一次，避免轮询变成握手风暴。
+3. **之后每次请求都带 `credentials: include`**（只在配了令牌时）：Cookie 是 HttpOnly 的，
+   JS 读不到也写不进 `Cookie` 头，只能让浏览器代发。
+
+三个硬约束（都不是「再配一个字段」能绕开的）：
+
+| 约束 | 后果 | 处置 |
+|---|---|---|
+| 令牌是**进程启动令牌**：DSH 每次重启换新 | 401 | 重新粘一次控制台打印的那条地址 |
+| Cookie 是 `SameSite=Strict` 且绑定 authority 的 `host:port` | 401（跨站时不带） | 酒馆必须与 DSH **同站**（同 hostname，端口不影响）；`localhost` 与 `192.168.x.x` 算两站 |
+| DSH 的**同源围栏**：`Origin` 必须与本机 authority 完全相同 | **403** | 改部署形状：同源反代，或由酒馆服务端代发 |
+
+> **401 与 403 必须分开报。** 401 = 没有登录态（去换令牌/换 Cookie）；403 = 有登录态也不让进，
+> 是浏览器安全围栏拒的。混成一句话的后果很具体：用户会一直重填同一个令牌，而这条路怎么填都不通。
+> 柏宝绘的 `dshUnauthorizedHint` / `dshForbiddenHint` 就是这两句话。
+
+**同源反代**（`tools/dsh-same-origin-proxy.mjs`，零依赖）：
+
+```
+node tools/dsh-same-origin-proxy.mjs        # 默认 :8080 → 酒馆 :8000，/story-image-bridge → DSH :3080
+BBI_DSH_ORIGIN=http://192.168.100.204:3080 node tools/dsh-same-origin-proxy.mjs
+```
+
+它在一个端口上同时供两侧：`/story-image-bridge/*` 与 `/?token=…` 转给 DSH（**Host 原样转发**，
+否则围栏不认），其余转给酒馆。浏览器眼里只有一个源：Cookie 能存能带、Origin 与 Host 一致。
+实测：`Origin=http://127.0.0.1:8080` → 200；`Origin=http://127.0.0.1:8000` → 403。
 
 ## 2. `GET {base}/health`
 
@@ -342,6 +389,10 @@ POST { "scene": "芙宁娜坐在歌剧院高台上，胡桃靠在柱子旁打哈
 | `INTERNAL` | 500 | 其它异常。 |
 
 **注意**：入队阶段的失败用 HTTP 状态码 + `{ok:false,code}`；任务跑起来之后的失败放在 `GET /job` 的 `status:'failed'` 里（HTTP 仍 200），同一个 `code` 词表。
+
+**403 不是协议码**：它由 DSH 的 Web 服务器在到达桥接之前返回（同源围栏 / 来源不可信），
+body 是纯文本 `forbidden`。柏宝绘把它折成 `UNAUTHORIZED`，但文案走「同源」那一条（§1.1），
+**不要**按「令牌不对」处置 —— 重填令牌不会让 403 变成 200。
 
 ## 6. 时序
 

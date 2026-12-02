@@ -18,6 +18,7 @@ import {
   vibeMetaFromData,
 } from '@/backends/vibeStore';
 import { DSH_DEFAULT_CONFIG_SET, type DshBridgeConn } from '@/backends/dshBridge';
+import { parseDshBridgeInput } from '@/backends/dshWebAuth';
 import { normalizeDshCharMappings, type DshCharMapping } from '@/state/dshCharMap';
 import { getContext } from '@/st/context';
 import { reactive, watch } from 'vue';
@@ -154,6 +155,17 @@ export interface ComfyUISettings extends BackendConn {
  * 命中判据仍然是正文，映射只决定**长相从哪儿来**（DSH 档案 / 动漫表 / 柏宝绘角色库）。
  */
 export interface DshBridgeSettings extends DshBridgeConn {
+  /**
+   * DSH Web 的登录令牌（`http://<host>:3080/?token=<令牌>` 里那一段）。
+   *
+   * 与 `token`（桥接自己的 x-bbi-token）是两种凭据：这一格是 DSH **整站**鉴权用的启动令牌，
+   * 只能拿去换一次登录 Cookie（详见 backends/dshWebAuth.ts）。
+   *
+   * 为什么单独存一格而不是直接从 url 拆：面板要能让用户看见「我配了登录令牌」，
+   * 而 url 那一格在存盘时要保持干净（带 `?token=` 的基址会让 endpoint() 拼出
+   * `...?token=x/health` 这种坏地址）。面板粘贴时自动拆分，一次性写进这两格。
+   */
+  webToken: string;
   /**
    * 固定提示词（DSH 渠道的“固定正面”）：由柏宝绘随请求发给 DSH，
    * 由 DSH 拼在成品串最前面（风格档之前）。空串 = 不追加。
@@ -1649,6 +1661,8 @@ function dshBridgeDefaults(): DshBridgeSettings {
   return {
     url: DSH_BRIDGE_DEFAULT_URL,
     token: '',
+    // 空串 = 这条连接不需要 DSH Web 的登录态（没有整站鉴权的 DSH 依然能直连）。
+    webToken: '',
     timeoutMs: DSH_BRIDGE_DEFAULT_TIMEOUT_MS,
     configSet: '',
     count: 1,
@@ -1897,8 +1911,14 @@ export function activeNaiEndpoint(): NaiEndpoint {
  */
 export function effectiveDshBridge(): DshBridgeConn {
   const d = settings.dshBridge;
+  // 用户很可能直接把 DSH 控制台打印的那条整地址（`http://host:3080/?token=…`）粘进「桥接地址」——
+  // 「拆令牌 + 补桥接路径」收口在这里:出图、探活、试跑、选择器全都走这一个出口,
+  // 面板输入框里存的是什么形状都不影响发出去的那一份(协议 §0)。
+  const parsed = parseDshBridgeInput(d.url);
   return {
-    url: d.url,
+    url: parsed.url,
+    // 面板上显式填的「Web 登录令牌」优先于地址里自带的那一段（改地址忘了带令牌时不至于丢登录态）。
+    webToken: (d.webToken ?? '').trim() || parsed.webToken,
     token: d.token,
     timeoutMs: d.timeoutMs,
     // 空串 = 跟随本插件的默认线(moss 真人线),见 DSH_DEFAULT_CONFIG_SET。
@@ -2030,6 +2050,8 @@ function normalizeDshBridge(raw: unknown, def: DshBridgeSettings): DshBridgeSett
   return {
     url: typeof o.url === 'string' ? o.url : def.url,
     token: typeof o.token === 'string' ? o.token : def.token,
+    // 空串有意义（= 不做 Web 登录），不能用 || 回落；顺手 trim：粘贴来的令牌尾部常带空格换行。
+    webToken: typeof o.webToken === 'string' ? o.webToken.trim() : def.webToken,
     // 超时给下限 5s:填 0 或负数会让每次出图当场超时,还不如回落默认值
     timeoutMs: Math.max(5000, Math.round(clampNumber(o.timeoutMs, def.timeoutMs, 5000, 900000))),
     configSet: typeof o.configSet === 'string' ? o.configSet : def.configSet,

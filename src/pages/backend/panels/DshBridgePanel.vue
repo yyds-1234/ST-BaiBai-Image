@@ -13,6 +13,7 @@ import {
   type DshHealth,
   type DshIdentitySummary,
 } from '@/backends/dshBridge';
+import { parseDshBridgeInput, sameSiteAsPage } from '@/backends/dshWebAuth';
 import BbiCombo from '@/components/BbiCombo.vue';
 import BbiSelect from '@/components/BbiSelect.vue';
 import Collapsible from '@/components/Collapsible.vue';
@@ -147,6 +148,33 @@ const timeoutSec = computed({
 });
 
 const COUNT_OPTIONS = ['1', '2', '3', '4'].map(v => ({ value: v, label: v + ' 张' }));
+
+// ── DSH Web 认证（整条地址粘贴）──────────────────────────────────────────────
+//
+// 「桥接地址」这一格必须能吃下 DSH 控制台打印的整条地址（`http://host:3080/?token=…`）：
+// 用户手里拿到的就是它，要求他手动拆成「基址 + 令牌」两格是白送一次错误。
+// 拆分在 backends/dshWebAuth（纯函数、单测锁着），这里只负责把结果写回设置；
+// 出图 / 探活那条路还有一层兜底（effectiveDshBridge 也解析），所以漏粘一次不会真的发错地址。
+function absorbDshUrl(): void {
+  const parsed = parseDshBridgeInput(settings.dshBridge.url);
+  if (parsed.webToken) settings.dshBridge.webToken = parsed.webToken;
+  if (parsed.url !== settings.dshBridge.url) settings.dshBridge.url = parsed.url;
+}
+
+/** 酒馆与 DSH 是不是同一站：DSH 的登录 Cookie 是 SameSite=Strict，跨站时浏览器根本不会带上。 */
+const dshSameSite = computed(() => sameSiteAsPage(effectiveDshBridge().url, window.location.hostname));
+
+/** 酒馆当前页面的主机名（「不同站」的提示里要把两头都摆出来，否则用户不知道该改哪边）。 */
+const pageHost = computed(() => window.location.hostname);
+
+/** DSH 那台的主机名。 */
+const dshHost = computed(() => {
+  try {
+    return new URL(effectiveDshBridge().url).hostname;
+  } catch {
+    return '';
+  }
+});
 
 // ── 档案映射 ───────────────────────────────────────────────────────────────
 //
@@ -449,23 +477,53 @@ async function probeCast(): Promise<void> {
             class="bbi-input"
             type="text"
             v-model="settings.dshBridge.url"
-            placeholder="http://127.0.0.1:3080/story-image-bridge"
+            placeholder="http://127.0.0.1:3080/story-image-bridge 或整条 http://主机:3080/?token=…"
             spellcheck="false"
+            @change="absorbDshUrl"
+            @blur="absorbDshUrl"
           />
+          <p class="bbi-field-hint">
+            可以直接粘 DSH 打印的整条地址（<code>http://主机:3080/?token=…</code>）：
+            离开这一格时令牌会自动拆到下面的「Web 登录令牌」，路径补成 <code>/story-image-bridge</code>。
+          </p>
         </div>
 
         <div class="bbi-field">
           <div class="bbi-field-head">
-            <span class="bbi-field-label">令牌</span>
+            <span class="bbi-field-label">Web 登录令牌</span>
+          </div>
+          <input
+            class="bbi-input"
+            type="password"
+            v-model="settings.dshBridge.webToken"
+            placeholder="…/?token= 后面那一段；留空 = 这条 DSH 没开整站鉴权"
+            spellcheck="false"
+          />
+          <p class="bbi-field-hint">
+            DSH 对整站做鉴权时必填：柏宝绘拿它换一次登录 Cookie（HttpOnly，之后由浏览器代发）。
+            <b>DSH 每次重启都会换新令牌</b>，失效了把新地址重新粘一次即可。
+          </p>
+          <p v-if="dshSameSite === false" class="bbi-field-hint dsh-auth-warn">
+            酒馆开在 <b>{{ pageHost }}</b>，DSH 在 <b>{{ dshHost }}</b> —— 不同站。
+            DSH 的登录 Cookie 是 SameSite=Strict，跨站不会带上，请改用同一个主机名/IP 打开酒馆（端口不影响）。
+          </p>
+        </div>
+
+        <div class="bbi-field">
+          <div class="bbi-field-head">
+            <span class="bbi-field-label">桥接令牌（x-bbi-token）</span>
           </div>
           <input
             class="bbi-input"
             type="password"
             v-model="settings.dshBridge.token"
-            placeholder="DSH 侧启用令牌校验时填；留空表示不校验"
+            placeholder="DSH 的 bridge.token；留空表示不校验"
             spellcheck="false"
           />
-          <p class="bbi-field-hint">留空 = 不发 x-bbi-token 头。DSH 未启用校验时无需填写。</p>
+          <p class="bbi-field-hint">
+            留空 = 不发 <code>x-bbi-token</code> 头。与「Web 登录令牌」是两回事：这一格只对
+            dsh-story-image 自己的 <code>bridge.token</code> 校验生效。
+          </p>
         </div>
 
         <div class="bbi-field">
@@ -1060,6 +1118,9 @@ async function probeCast(): Promise<void> {
 }
 
 /* 自动认角色的开关行：复选框 + 一句人话。用 label 包住，点字也能勾上。 */
+.dsh-auth-warn {
+  color: var(--bbi-warning, #b8860b);
+}
 .dsh-auto-row {
   display: flex;
   align-items: center;
@@ -1086,4 +1147,3 @@ async function probeCast(): Promise<void> {
   color: var(--bbi-label-secondary, rgba(127, 127, 127, 0.95));
 }
 </style>
-
