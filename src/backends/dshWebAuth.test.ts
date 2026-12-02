@@ -168,7 +168,7 @@ describe('同源判定 / 「连响应都没拿到」的说法', () => {
     expect(sameOriginAsPage('http://192.168.100.204:3080/story-image-bridge', '')).toBeNull();
   });
 
-  it('网络层失败说「没拿到响应 + 两种可能」，并指出跨源这一种', () => {
+  it('网络层失败：跨源时直接判定为围栏，不再说「超时」也不再列两种可能', () => {
     const text = dshNetworkHint({
       url: 'http://192.168.100.204:3080/story-image-bridge',
       webToken: 'abc',
@@ -179,8 +179,9 @@ describe('同源判定 / 「连响应都没拿到」的说法', () => {
     expect(text).toContain('没拿到 DSH 的响应');
     expect(text).toContain('Failed to fetch');
     expect(text).toContain('同源围栏');
-    // 跨源时不该留活口：直接说「那一定是 ①」
-    expect(text).toContain('一定是 ①');
+    // 跨源时不该留活口：直接判定为围栏，不再列「两种可能」
+    expect(text).not.toContain('两种可能');
+    expect(text).toContain('不同源怎么配令牌都过不去');
     expect(text).toContain('tools/dsh-same-origin-proxy.mjs');
   });
 });

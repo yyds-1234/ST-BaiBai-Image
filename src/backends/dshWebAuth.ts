@@ -205,13 +205,11 @@ export function dshUnauthorizedHint(facts: DshAuthFacts): string {
 export function dshForbiddenHint(facts: DshAuthFacts): string {
   const target = dshOrigin(facts.url) || String(facts.url ?? '').trim();
   const page = String(facts.pageOrigin ?? '').trim();
-  return 'DSH 拒绝了这个来源（403）：**不是令牌问题**。DSH 的 Web 服务器有一道同源围栏'
+  // 这段会原样出现在 toastr / 卡片里（纯文本，不解析 Markdown），所以不用 ** 加粗。
+  return 'DSH 拒绝了这个来源（403）：不是令牌问题。DSH 的 Web 服务器有一道同源围栏'
     + '（Host 必须是它自己，且浏览器带来的 Origin 必须与它完全一致），'
-    + `现在酒馆在 ${page || '另一个源'}、桥接在 ${target} —— 端口不同就是两个源。`
-    + '浏览器里的柏宝绘带着 Origin，怎么配令牌都过不去。两条可行做法：'
-    + '① 让酒馆与 DSH 同源：前面挂一层反代，把 /story-image-bridge 转给 DSH、其余转给酒馆，'
-    + '再用那个地址打开酒馆（仓库 tools/dsh-same-origin-proxy.mjs 就是干这个的）；'
-    + '② 由酒馆的服务端代发这条请求（浏览器不跨源）。';
+    + `现在酒馆在 ${page || '另一个源'}、桥接在 ${target} —— 不同源怎么配令牌都过不去。`
+    + '做法：① 让酒馆与 DSH 同源（tools/dsh-same-origin-proxy.mjs）；② 由酒馆服务端代发这条请求。';
 }
 
 /**
@@ -228,14 +226,17 @@ export function dshNetworkHint(facts: DshAuthFacts & { transportError?: string }
   const detail = String(facts.transportError ?? '').trim();
   const same = sameOriginAsPage(facts.url, facts.pageOrigin);
   const detailText = detail ? `（${detail}）` : '';
-  const parts = [
-    `浏览器没拿到 DSH 的响应${detailText}：请求在网络层就失败了，看不到状态码。`,
-    '两种可能：① **跨源被 DSH 的同源围栏挡下** —— 被拒的响应不带 CORS 头，浏览器会把它变成「Failed to fetch」，',
-    '看着跟超时一样；② DSH 没在跑，或地址/端口不对（DSH 默认只绑回环，绑局域网要 --host）。',
-  ];
+  // 同样是纯文本出口（toastr / 卡片），别用 Markdown 记号 —— 用户会看到字面的星号。
+  const head = `浏览器没拿到 DSH 的响应${detailText}：请求在网络层就失败了，没有状态码。`;
+  // 已经知道两边不同源时不再列「两种可能」：那种部署下只可能是围栏，说了反而分散注意力。
   if (same === false) {
-    parts.push(`现在酒馆在 ${page || '另一个源'}、桥接在 ${target} —— 端口不同就是两个源，那一定是 ①。`);
+    return head
+      + '跨源被 DSH 的同源围栏拒了——被拒的响应不带 CORS 头，浏览器干脆不把状态码交给 JS；'
+      + `现在酒馆在 ${page}、桥接在 ${target}，不同源怎么配令牌都过不去。`
+      + '用 tools/dsh-same-origin-proxy.mjs 把两边摆到同一个源上，或由酒馆服务端代发这条请求。';
   }
-  parts.push('若是 ①：用 tools/dsh-same-origin-proxy.mjs 让两边同源，或由酒馆服务端代发这条请求。');
-  return parts.join('');
+  return head
+    + '两种可能：① 跨源被同源围栏拒（被拒响应不带 CORS 头，浏览器只给 Failed to fetch）；'
+    + '② DSH 没在跑，或地址/端口不对（默认只绑回环，绑局域网要 --host）。'
+    + '若是 ①：用 tools/dsh-same-origin-proxy.mjs 让两边同源。';
 }

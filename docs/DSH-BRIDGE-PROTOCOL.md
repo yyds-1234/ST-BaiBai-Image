@@ -79,11 +79,20 @@ DSH Web 现在对**整站**做鉴权：除「`GET /` 且带一个合法 `?token=
 ```
 node tools/dsh-same-origin-proxy.mjs        # 默认 :8080 → 酒馆 :8000，/story-image-bridge → DSH :3080
 BBI_DSH_ORIGIN=http://192.168.100.204:3080 node tools/dsh-same-origin-proxy.mjs
+
+# 酒馆在另一台机器时（实测部署：酒馆 192.168.100.2、DSH 192.168.100.204）：
+# 反代**必须跑在 DSH 那台** —— 它的 Host 围栏只认自己的绑定地址，跑在别处 Host 就过不去。
+BBI_ST_ORIGIN=http://192.168.100.2:8000 BBI_DSH_ORIGIN=http://192.168.100.204:3080 node tools/dsh-same-origin-proxy.mjs
+```
 ```
 
 它在一个端口上同时供两侧：`/story-image-bridge/*` 与 `/?token=…` 转给 DSH（**Host 原样转发**，
 否则围栏不认），其余转给酒馆。浏览器眼里只有一个源：Cookie 能存能带、Origin 与 Host 一致。
 实测：`Origin=http://127.0.0.1:8080` → 200；`Origin=http://127.0.0.1:8000` → 403。
+
+换源之后要改的东西只有两样：**用反代地址打开酒馆**（例如 `http://192.168.100.204:8080`），
+柏宝绘的「桥接地址」也填同一个源（`http://192.168.100.204:8080/story-image-bridge`，
+或整条 `http://192.168.100.204:8080/?token=…` 让它自己拆）。两端不同源就还是 403。
 
 ## 2. `GET {base}/health`
 
