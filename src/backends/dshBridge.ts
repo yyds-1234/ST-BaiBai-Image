@@ -1,6 +1,6 @@
 import type { ComfyImageResult } from '@/backends/comfyui';
 import type { Orientation } from '@/backends/size';
-import { dshForbiddenHint, dshOrigin, dshUnauthorizedHint, loginDshWeb } from '@/backends/dshWebAuth';
+import { dshForbiddenHint, dshNetworkHint, dshOrigin, dshUnauthorizedHint, loginDshWeb } from '@/backends/dshWebAuth';
 
 /**
  * DSH 写手后端:把画面占位交给本机 DSH 的 dsh-story-image 插件,由它写成品画面串并出图。
@@ -454,6 +454,33 @@ async function dshFetch(
   return send();
 }
 
+/** 是不是我们自己抛的协议错误（带 code）。用来把「fetch 在网络层就失败」与「业务失败」分开。 */
+function isDshError(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === 'string' && code in DEFAULT_ERRORS;
+}
+
+/**
+ * 浏览器**连响应都没拿到**（fetch 自己 reject）。
+ *
+ * 这不是超时：跨源被 DSH 的同源围栏拒掉、DSH 没在跑、地址写错都长成同一个 `TypeError`。
+ * 以前这里一律报「连接 DSH 超时（15s）」，于是用户去等、去重试、去重填令牌 —— 而问题其实
+ * 三秒就能看出来（实测：酒馆 :8000 打桥接 :3080，浏览器直接 Failed to fetch）。
+ */
+function networkFailure(conn: DshBridgeConn, error: unknown, url: string): Error {
+  return dshError(
+    TIMEOUT_CODE,
+    dshNetworkHint({
+      url: conn.url,
+      webToken: conn.webToken ?? '',
+      bridgeToken: conn.token,
+      pageOrigin: typeof location === 'undefined' ? '' : location.origin,
+      pageHost: typeof location === 'undefined' ? '' : location.hostname,
+      transportError: error instanceof Error ? error.message : String(error ?? ''),
+    }) + `（${url}）`,
+  );
+}
+
 /**
  * 合并「外部取消」与「本次超时」。
  *
@@ -548,6 +575,8 @@ export async function probeDshBridge(conn: DshBridgeConn, signal?: AbortSignal):
   } catch (error) {
     const why = linked.reason();
     if (why === 'abort') throw error;
+    // 计时器没响 = fetch 自己在网络层失败了（跨源被拒 / DSH 没在跑），那不是超时。
+    if (why === null) throw networkFailure(conn, error, endpoint(conn.url, 'health'));
     throw dshError(TIMEOUT_CODE, `连接 DSH 超时(${Math.round(probeTimeout / 1000)}s):${conn.url.trim()}`);
   }
   linked.reason();
@@ -600,6 +629,7 @@ async function getSelectorJson(
   } catch (error) {
     const why = linked.reason();
     if (why === 'abort') throw error;
+    if (why === null) throw networkFailure(conn, error, endpoint(conn.url, path));
     throw dshError(TIMEOUT_CODE, `请求 DSH 超时（${Math.round(timeout / 1000)}s）：${conn.url.trim()}`);
   }
   linked.reason();
@@ -689,6 +719,7 @@ async function shortRequest(
   } catch (error) {
     const why = linked.reason();
     if (why === 'abort') throw error;
+    if (why === null) throw networkFailure(conn, error, endpoint(conn.url, path));
     throw dshError(TIMEOUT_CODE, `请求 DSH 超时(${Math.round(timeout / 1000)}s):${conn.url.trim()}`);
   }
   linked.reason();
@@ -863,6 +894,7 @@ async function postShortJson(
   } catch (error) {
     const why = linked.reason();
     if (why === 'abort') throw error;
+    if (why === null) throw networkFailure(conn, error, endpoint(conn.url, path));
     throw dshError(TIMEOUT_CODE, `请求 DSH 超时（${Math.round(timeout / 1000)}s）：${conn.url.trim()}`);
   }
   linked.reason();
@@ -996,6 +1028,8 @@ export async function generateDshImage(
         + '可到「渠道 → DSH 写手」调大超时，或稍后重试',
       );
     }
+    // 网络层失败（不是我们掐的、也不是协议错误）→ 说清「可能在同源围栏上」。
+    if (why === null && !isDshError(error)) throw networkFailure(conn, error, endpoint(conn.url, 'generate'));
     // 外部取消：原样抛（调用方靠 name === 'AbortError' 区分「用户点了取消」）。
     throw error;
   } finally {

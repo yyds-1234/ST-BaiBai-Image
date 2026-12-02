@@ -4,9 +4,11 @@ import {
   dshLoginUrl,
   dshOrigin,
   dshForbiddenHint,
+  dshNetworkHint,
   dshUnauthorizedHint,
   loginDshWeb,
   parseDshBridgeInput,
+  sameOriginAsPage,
   sameSiteAsPage,
 } from '@/backends/dshWebAuth';
 
@@ -155,6 +157,30 @@ describe('sameSiteAsPage / dshUnauthorizedHint（401 怎么跟人说）', () => 
     expect(text).toContain('http://192.168.100.204:8000');
     expect(text).toContain('http://192.168.100.204:3080');
     // 得给出可行的下一步，而不是只说不行
+    expect(text).toContain('tools/dsh-same-origin-proxy.mjs');
+  });
+});
+
+describe('同源判定 / 「连响应都没拿到」的说法', () => {
+  it('同源比的是 scheme+host+port：同主机不同端口就是不同源', () => {
+    expect(sameOriginAsPage('http://192.168.100.204:3080/story-image-bridge', 'http://192.168.100.204:3080')).toBe(true);
+    expect(sameOriginAsPage('http://192.168.100.204:3080/story-image-bridge', 'http://192.168.100.204:8000')).toBe(false);
+    expect(sameOriginAsPage('http://192.168.100.204:3080/story-image-bridge', '')).toBeNull();
+  });
+
+  it('网络层失败说「没拿到响应 + 两种可能」，并指出跨源这一种', () => {
+    const text = dshNetworkHint({
+      url: 'http://192.168.100.204:3080/story-image-bridge',
+      webToken: 'abc',
+      bridgeToken: '',
+      pageOrigin: 'http://192.168.100.204:8000',
+      transportError: 'Failed to fetch',
+    });
+    expect(text).toContain('没拿到 DSH 的响应');
+    expect(text).toContain('Failed to fetch');
+    expect(text).toContain('同源围栏');
+    // 跨源时不该留活口：直接说「那一定是 ①」
+    expect(text).toContain('一定是 ①');
     expect(text).toContain('tools/dsh-same-origin-proxy.mjs');
   });
 });

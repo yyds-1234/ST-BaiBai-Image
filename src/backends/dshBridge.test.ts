@@ -588,11 +588,16 @@ describe('probeDshBridge', () => {
     expect(health.llmAvailable).toBe(false);
   });
 
-  it('连不上时抛 COMFY_UNAVAILABLE，而不是把面板挂住', async () => {
+  it('连不上时抛 COMFY_UNAVAILABLE，但说的是「没拿到响应」而不是「超时」', async () => {
+    // 浏览器里「跨源被围栏拒」与「DSH 没在跑」都长成这个 TypeError。以前一律报
+    // 「连接 DSH 超时（15s）」，用户就去等 —— 而它压根不是超时，等多久都不会好。
     fetchMock.mockRejectedValueOnce(new TypeError('Failed to fetch'));
     const error = (await probeDshBridge(conn()).catch(e => e)) as Error & { code?: string };
     expect(error.code).toBe('COMFY_UNAVAILABLE');
-    expect(error.message).toContain('连接 DSH 超时');
+    expect(error.message).toContain('没拿到 DSH 的响应');
+    expect(error.message).toContain('同源围栏');
+    expect(error.message).toContain('Failed to fetch');
+    expect(error.message).not.toContain('连接 DSH 超时');
   });
 });
 

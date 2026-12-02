@@ -147,6 +147,27 @@ export function sameSiteAsPage(url: string, pageHost?: string): boolean | null {
 }
 
 /**
+ * 目标与酒馆是不是**同源**（scheme + host + port 全等）。
+ *
+ * 与上面的「同站」是两个判据，别混：
+ *   - Cookie 的 `SameSite=Strict` 只认**站**（同 hostname 即可，端口不算）；
+ *   - DSH 的**同源围栏**认的是**源**：`Origin` 必须与它自己的 authority 完全一致，端口不同就是两个源。
+ * 面板要警告的是后者 —— 同站但不同端口的部署，令牌能换到 Cookie，请求照样被挡回来。
+ */
+export function sameOriginAsPage(url: string, pageOrigin?: string): boolean | null {
+  const page = String(pageOrigin ?? '').trim().toLowerCase();
+  if (!page) return null;
+  let target = '';
+  try {
+    target = new URL(String(url ?? '').trim()).origin.toLowerCase();
+  } catch {
+    return null;
+  }
+  if (!target || target === 'null') return null;
+  return target === page;
+}
+
+/**
  * 401 时给人看的那段话。
  *
  * 分两种：带令牌（已经试过换 Cookie）与没带令牌（压根没配）。**必须写清「怎么改」** ——
@@ -191,4 +212,30 @@ export function dshForbiddenHint(facts: DshAuthFacts): string {
     + '① 让酒馆与 DSH 同源：前面挂一层反代，把 /story-image-bridge 转给 DSH、其余转给酒馆，'
     + '再用那个地址打开酒馆（仓库 tools/dsh-same-origin-proxy.mjs 就是干这个的）；'
     + '② 由酒馆的服务端代发这条请求（浏览器不跨源）。';
+}
+
+/**
+ * 浏览器**连响应都没拿到**时给人看的那段话（fetch 自己 reject，没有状态码）。
+ *
+ * 为什么单独一段：跨源被围栏拒掉时，那个 403 响应不带 CORS 头，浏览器不会把它交给 JS，
+ * 而是抛一个 `TypeError: Failed to fetch` —— 与「DSH 没在跑」在代码里长得一模一样，
+ * 也都**不是超时**。以前这里一律报「连接 DSH 超时（15s）」，用户于是去等、去重试、去重填令牌，
+ * 而真相是三秒就能看出来的部署问题。
+ */
+export function dshNetworkHint(facts: DshAuthFacts & { transportError?: string }): string {
+  const target = dshOrigin(facts.url) || String(facts.url ?? '').trim();
+  const page = String(facts.pageOrigin ?? '').trim();
+  const detail = String(facts.transportError ?? '').trim();
+  const same = sameOriginAsPage(facts.url, facts.pageOrigin);
+  const detailText = detail ? `（${detail}）` : '';
+  const parts = [
+    `浏览器没拿到 DSH 的响应${detailText}：请求在网络层就失败了，看不到状态码。`,
+    '两种可能：① **跨源被 DSH 的同源围栏挡下** —— 被拒的响应不带 CORS 头，浏览器会把它变成「Failed to fetch」，',
+    '看着跟超时一样；② DSH 没在跑，或地址/端口不对（DSH 默认只绑回环，绑局域网要 --host）。',
+  ];
+  if (same === false) {
+    parts.push(`现在酒馆在 ${page || '另一个源'}、桥接在 ${target} —— 端口不同就是两个源，那一定是 ①。`);
+  }
+  parts.push('若是 ①：用 tools/dsh-same-origin-proxy.mjs 让两边同源，或由酒馆服务端代发这条请求。');
+  return parts.join('');
 }

@@ -13,7 +13,7 @@ import {
   type DshHealth,
   type DshIdentitySummary,
 } from '@/backends/dshBridge';
-import { parseDshBridgeInput, sameSiteAsPage } from '@/backends/dshWebAuth';
+import { parseDshBridgeInput, sameOriginAsPage } from '@/backends/dshWebAuth';
 import BbiCombo from '@/components/BbiCombo.vue';
 import BbiSelect from '@/components/BbiSelect.vue';
 import Collapsible from '@/components/Collapsible.vue';
@@ -161,16 +161,21 @@ function absorbDshUrl(): void {
   if (parsed.url !== settings.dshBridge.url) settings.dshBridge.url = parsed.url;
 }
 
-/** 酒馆与 DSH 是不是同一站：DSH 的登录 Cookie 是 SameSite=Strict，跨站时浏览器根本不会带上。 */
-const dshSameSite = computed(() => sameSiteAsPage(effectiveDshBridge().url, window.location.hostname));
+/**
+ * 酒馆与 DSH 是不是**同源**（scheme + host + port 全等）。
+ *
+ * 判据必须是 origin 而不是 hostname：挡在中间的是 DSH 的同源围栏（Origin 必须与它自己的
+ * authority 完全一致），同主机不同端口照样过不去 —— 而这正是最常见的那种部署。
+ */
+const dshSameOrigin = computed(() => sameOriginAsPage(effectiveDshBridge().url, window.location.origin));
 
-/** 酒馆当前页面的主机名（「不同站」的提示里要把两头都摆出来，否则用户不知道该改哪边）。 */
-const pageHost = computed(() => window.location.hostname);
+/** 酒馆当前页面的源（提示里要把两头都摆出来，用户才知道该改哪边）。 */
+const pageOrigin = computed(() => window.location.origin);
 
-/** DSH 那台的主机名。 */
-const dshHost = computed(() => {
+/** 桥接那个源。 */
+const dshOriginText = computed(() => {
   try {
-    return new URL(effectiveDshBridge().url).hostname;
+    return new URL(effectiveDshBridge().url).origin;
   } catch {
     return '';
   }
@@ -503,9 +508,11 @@ async function probeCast(): Promise<void> {
             DSH 对整站做鉴权时必填：柏宝绘拿它换一次登录 Cookie（HttpOnly，之后由浏览器代发）。
             <b>DSH 每次重启都会换新令牌</b>，失效了把新地址重新粘一次即可。
           </p>
-          <p v-if="dshSameSite === false" class="bbi-field-hint dsh-auth-warn">
-            酒馆开在 <b>{{ pageHost }}</b>，DSH 在 <b>{{ dshHost }}</b> —— 不同站。
-            DSH 的登录 Cookie 是 SameSite=Strict，跨站不会带上，请改用同一个主机名/IP 打开酒馆（端口不影响）。
+          <p v-if="dshSameOrigin === false" class="bbi-field-hint dsh-auth-warn">
+            酒馆开在 <b>{{ pageOrigin }}</b>，桥接在 <b>{{ dshOriginText }}</b> —— <b>不同源</b>。
+            DSH 的同源围栏会直接拒掉跨源请求（浏览器里表现为 403 或「Failed to fetch」），
+            令牌配得再对也过不去：用 <code>tools/dsh-same-origin-proxy.mjs</code> 把两边摆到同一个源上，
+            或让酒馆服务端代发这条请求。
           </p>
         </div>
 
