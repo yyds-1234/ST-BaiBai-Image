@@ -286,8 +286,8 @@ export interface DshRole {
 }
 
 export interface DshGenerateValues {
-  /** 画面占位散文。 */
-  scene: string;
+  /** 画面占位散文。`regenerate: true`（重绘）时可缺省 —— 上一版就在会话历史里。 */
+  scene?: string;
   /**
    * 固定提示词（DSH 渠道的“固定正面”）：DSH 会把它拼在成品串最前面
    * （风格档之前）。空串/缺省 = 不发，老 DSH 插件会忽略这个未知字段。
@@ -341,6 +341,15 @@ export interface DshGenerateValues {
    * 空串不发：老插件忽略未知字段，新插件则会把空串当成「有这一项但没内容」。
    */
   revision?: string;
+  /**
+   * 同一帧再出一张（桥接 3.0.0 / 协议 3.2.0 的 `regenerate`）：重绘时发 `true`。
+   *
+   * 会话里留着上一版那一帧，所以**不再重发 scene** —— 只带这一个布尔 +（可选）revision：
+   * 有 revision → 【改稿要求】（以会话里上一版为底，只改点到的地方）；
+   * 没有 revision → 【原样重出】（上一版逐字再交一次，换 seed 由 DSH 侧负责）。
+   * 不传 = 正常画一帧新的（首发）。与阅读器的重绘口径一致（2026-12-17）。
+   */
+  regenerate?: boolean;
   size: Orientation;
   /** 追加负向串;DSH 侧与配置集 negativeHint 合并,不替换。 */
   negative?: string;
@@ -945,14 +954,18 @@ export async function generateDshImage(
   progress: DshProgress = {},
 ): Promise<DshImageResult> {
   if (!conn.url.trim()) throw dshError('BAD_REQUEST', '请先填写 DSH 桥接地址');
+  const regenerate = values.regenerate === true;
   const scene = (values.scene ?? '').trim();
-  if (!scene) throw dshError('BAD_REQUEST', '画面描述不能为空');
+  // 重绘（regenerate）只带改稿要求：上一版在会话历史里，正文与剧情都不再重发。
+  if (!scene && !regenerate) throw dshError('BAD_REQUEST', '画面描述不能为空');
 
   const payload: Record<string, unknown> = {
-    scene,
     size: values.size ?? 'portrait',
     seed: Number.isFinite(values.seed) && values.seed > 0 ? Math.floor(values.seed) : 0,
   };
+  if (regenerate) payload.regenerate = true;
+  // 重绘时即使调用方带了 scene 也不发 —— 会话消息只该有【改稿要求】/【原样重出】
+  if (!regenerate) payload.scene = scene;
   // 可选字段一律「有才发」：发空串会让 DSH 侧把「没填」当成「显式要求空」，
   // 例如 configSet 空串本应表示「用默认集」，发过去可能被当成一个不存在的集 id。
   // characters 与 roles 是两条并行通道（名字查档案 / 自带块），可以同时发：
@@ -968,7 +981,8 @@ export async function generateDshImage(
   if (values.fixedPrompt?.trim()) payload.fixedPrompt = values.fixedPrompt.trim();
   // 剧情上下文（2.23.0）：空串不发 —— 老插件会忽略这个未知字段，新插件会把它排进写手的 `## 剧情`；
   // 发空串则等于声明「这一单有剧情字段但内容是空的」，白让写手多读一个小标题。
-  if (values.story?.trim()) payload.story = values.story.trim();
+  // 剧情上下文只在首发发；重绘的会话消息本来就不带【剧情】段。
+  if (!regenerate && values.story?.trim()) payload.story = values.story.trim();
   // 修改意见（2.26.0）：重画时用户写的「哪里不对」。有才发 —— 空串等于声明「有这一项但没内容」。
   if (values.revision?.trim()) payload.revision = values.revision.trim();
   if (conn.count > 0) payload.count = Math.min(8, Math.max(1, Math.floor(conn.count)));

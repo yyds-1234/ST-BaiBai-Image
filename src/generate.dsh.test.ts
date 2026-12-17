@@ -325,6 +325,50 @@ describe('generateImage: dsh 分支', () => {
     expect(body.scene).toBe('1girl, rooftop');
   });
 
+  // 重绘口径与阅读器对齐（2026-12-17）：重绘 = 同一帧再出一张，只发 regenerate + revision。
+  // 会话历史里就有上一版那一帧，所以独占位散文、剧情都不该再发（桥接 3.2.0 的瘦身口径）。
+  it('重绘（dshRegenerate）发 regenerate:true + revision，不再重发 scene / story', async () => {
+    dshReady();
+    acceptThenDone();
+    await generateImage({
+      prompt: '',
+      dsh: '傍晚的天台，她靠着栏杆回头',
+      dshStory: '她刚推门上来。',
+      dshRevision: '把灯光换成夜晚',
+      dshRegenerate: true,
+      size: 'portrait',
+      seed: 42,
+      source: { chatId: 'c1', messageId: 7, slot: 0 },
+    });
+    const body = JSON.parse(String((fetchMock.mock.calls[0] as [string, RequestInit])[1].body));
+    expect(body.regenerate).toBe(true);
+    expect(body.revision).toBe('把灯光换成夜晚');
+    expect(body.scene).toBeUndefined();
+    expect(body.story).toBeUndefined();
+    expect(body.source).toEqual({ chatId: 'c1', messageId: 7, slot: 0 });
+  });
+
+  it('原样重出（重绘留空）也合法：没有 scene / revision，只发 regenerate:true —— 不报「画面描述」', async () => {
+    dshReady();
+    acceptThenDone();
+    const output = await generateImage({ prompt: '', dsh: '', size: 'portrait', seed: 1, dshRegenerate: true });
+    const body = JSON.parse(String((fetchMock.mock.calls[0] as [string, RequestInit])[1].body));
+    expect(body.regenerate).toBe(true);
+    expect(body.revision).toBeUndefined();
+    expect(body.scene).toBeUndefined();
+    expect(body.story).toBeUndefined();
+    expect(output.backend).toBe('dshbridge');
+  });
+
+  it('首次生成（不带 dshRegenerate）不发 regenerate 字段，照旧带占位散文', async () => {
+    dshReady();
+    acceptThenDone();
+    await generateImage({ prompt: '', dsh: '傍晚的天台，她靠着栏杆回头', size: 'portrait', seed: 1 });
+    const body = JSON.parse(String((fetchMock.mock.calls[0] as [string, RequestInit])[1].body));
+    expect(body.regenerate).toBeUndefined();
+    expect(body.scene).toBe('傍晚的天台，她靠着栏杆回头');
+  });
+
 
   it('占位卡片撞上本地后端 → 分派之前就拦下，并说清该切哪个渠道', async () => {
     // 不拦的话这两句会一路走到 comfyui.ts / nai.ts 入口那两句「正向提示词不能为空」：

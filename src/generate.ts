@@ -87,6 +87,15 @@ export interface GenerateInput {
    */
   dshRevision?: string;
   /**
+   * 这一单是「重绘」（桥接 3.0.0 / 协议 3.2.0 的 `regenerate`）：同一帧再出一张。
+   *
+   * 与阅读器同口径（2026-12-17）：会话里留着上一版那一帧，所以**不再重发占位散文 / 剧情 /
+   * 角色**，只带这一个布尔 +（可选）`dshRevision`。
+   * 有 revision → 【改稿要求】；没有 → 【原样重出】（换 seed 由 DSH 侧插件负责）。
+   * 不传 = 正常画一帧新的（首次生成）。
+   */
+  dshRegenerate?: boolean;
+  /**
    * 角色外貌（柏宝绘的角色库认出来的在场角色，按出场顺序）。
    *
    * **角色由柏宝绘管理**：它看得见正文、知道这一轮谁在场、长什么样，直接把外貌串交给 DSH。
@@ -396,19 +405,24 @@ export async function generateImage(
       // dshSceneForBridge:占位若是 v2.1 的三行(人物名称 / 人物服装 / 场景描述),在这里
       // 拉直成协议顺序与全角标签;旧的一段散文占位原样返回。三种信息一起进 scene ——
       // 与阅读器送正文走的是同一个桥接字段,DSH 侧看到的请求形状因此完全一致。
+      // 重绘（与阅读器同口径，2026-12-17）：只发 regenerate（+ revision），不再重发
+      // scene / story —— 上一版就在会话历史里。首次生成仍照旧带占位散文。
+      const dshRegenerate = input.dshRegenerate === true;
       const scene = dshSceneForBridge(dshScene) || input.prompt.trim();
-      if (!scene) throw new Error('这条占位没有画面描述,无法交给 DSH');
+      if (!scene && !dshRegenerate) throw new Error('这条占位没有画面描述,无法交给 DSH');
       const conn = effectiveDshBridge();
       const output = await generateDshImage(
         conn,
         {
-          scene,
+          scene: dshRegenerate ? undefined : scene,
           // 固定提示词（DSH 渠道的“固定正面”）：DSH 会拼在成品串最前面；空串不发。
           fixedPrompt: settings.dshBridge.fixedPrompt.trim() || undefined,
           // 剧情上下文（桥接 2.23.0）：只给写手理解前因，不进画面串 —— 见 autoTag/dshStory.ts 的文件头。
-          story: input.dshStory,
+          story: dshRegenerate ? undefined : input.dshStory,
           // 修改意见（桥接 2.26.0）：这一单是重画，用户写了要改什么（写手的 `## 修改要求`）。
           revision: input.dshRevision,
+          // 重绘：同一帧再出一张（协议 3.2.0）—— 与阅读器的 regenerate 同字段。
+          regenerate: dshRegenerate ? true : undefined,
           // 两条角色通道并行（协议 §3.1）：映射过的人按名字去 DSH 档案里查（能用 LoRA / line 门禁），
           // 没映射的人由柏宝绘把自己的块交过去。空清单整个字段不发 —— 发了等于声明「这批角色没长相」。
           characters: input.dshCharacters?.length ? input.dshCharacters : undefined,
@@ -441,7 +455,8 @@ export async function generateImage(
       dshLine = output.line;
       // DSH 回了成品串就用它(那是「这次究竟发了什么」的唯一真相);没回就记散文本身,
       // 至少比一个空串更能说明这张图画的是什么。
-      finalPrompt = output.prompt.trim() || scene;
+      // 重绘没带 scene，DSH 也没回成品串时不能拿没发出去的散文充数。
+      finalPrompt = output.prompt.trim() || (dshRegenerate ? '' : scene);
       finalNegative = output.negative || input.negative || '';
       reportPrompt(progress, finalPrompt, finalNegative);
       meta = {
@@ -545,4 +560,3 @@ export async function generateImage(
     release?.();
   }
 }
-

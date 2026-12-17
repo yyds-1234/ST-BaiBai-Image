@@ -27,6 +27,7 @@ import { hydrateMessage } from '@/floor/hydrate';
 import { openLightbox } from '@/floor/lightbox';
 import { confirmImageMissing, isImageMissing } from '@/floor/missingImages';
 import { openPromptEditor } from '@/floor/promptEditor';
+import { redoPlan } from '@/floor/redoPlan';
 import {
   deleteImageResult,
   promptHash,
@@ -321,15 +322,32 @@ function onRegenerate(): void {
   void generate();
 }
 
-/** 提交修改意见：留空 = 原样重画（老行为），有字才带上这一段。 */
+/**
+ * 上一次 generate() 的选项：失败后的「重试」重放同一单 —— 改稿意见与 regenerate 标志不丢。
+ * 与阅读器的 retryJob（重放 job.options）同一个口径；以前重试一律 generate()，
+ * 会把「按这条重画」静默变成一次首发（【本次要求】而不是【改稿要求】）。
+ */
+let lastOptions: { revision?: string; regenerate?: boolean } = {};
+
+/** 失败行里的「重试」：重放上一单的选项（有改稿意见 / regenerate 时就照原样再来）。 */
+function retryLast(): void {
+  void generate(lastOptions);
+}
+
+/** 提交修改意见：留空 = 原样重画（老行为），有字才带上这一段。
+ *  DSH 渠道一切重绘都是**同一帧再出一张**（协议 3.2.0 的 regenerate）——
+ *  与阅读器的重绘同口径：只发 regenerate（+ revision），不再重发占位散文。
+ *  例外：卡片正显示的是**旧提示词的图**（isStale）时，点重绘是拿新占位画第一张 ——
+ *  这时必须发 scene 而不发 regenerate，否则会话会拿上一版改，新占位永远不生效。 */
 function submitRevise(): void {
   const text = reviseText.value.trim();
   reviseOpen.value = false;
-  void generate(text ? { revision: text } : {});
+  void generate(redoPlan(text, isStale.value));
 }
 
-async function generate(options: { revision?: string } = {}): Promise<void> {
+async function generate(options: { revision?: string; regenerate?: boolean } = {}): Promise<void> {
   if (busy.value || planning.value || !configured.value) return;
+  lastOptions = options;
   const slot = key.value;
   const currentHash = hash.value;
   // 这一单画谁、长相从哪儿来，在**发请求前**一次算清（纯函数，见 state/dshCharMap）：
@@ -375,6 +393,9 @@ async function generate(options: { revision?: string } = {}): Promise<void> {
       : undefined,
     // 修改意见（桥接 2.26.0）：重画时用户写的「这次要改什么」。留空就不发这个字段。
     dshRevision: options.revision?.trim() || undefined,
+    // 同一帧再出一张（桥接 3.0.0 / 协议 3.2.0 的 regenerate，与阅读器同字段）：
+    // 「重新生图」弹框里点下去的那一单恒为 true —— 有字是【改稿要求】，留空是【原样重出】。
+    dshRegenerate: dshActive.value && options.regenerate === true ? true : undefined,
     dshCharacters: dshPlan.characters,
     dshRoles: dshPlan.roles,
     // 自动认角色（协议 §3.1，桥接 2.14.0）：这一单里没映射命中的人，让 DSH 自己从占位正文里认人。
@@ -913,7 +934,7 @@ onMounted(() => {
     <!-- 状态行:仅出错 / 提示词已改时出现,平时零占位 -->
     <p v-if="phase === 'error'" class="bbi-figure__status bbi-figure__status--error">
       {{ error
-      }}<button v-if="configured" class="bbi-figure__retry" type="button" @click="generate()">
+      }}<button v-if="configured" class="bbi-figure__retry" type="button" @click="retryLast()">
         重试
       </button>
     </p>

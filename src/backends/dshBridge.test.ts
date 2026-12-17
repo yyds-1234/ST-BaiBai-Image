@@ -348,6 +348,32 @@ describe('generateDshImage（协议 v2：入队 + 轮询）', () => {
     );
     expect(fetchMock).not.toHaveBeenCalled();
   });
+
+  it('重绘（regenerate:true）允许不带 scene：只发 regenerate + revision（与阅读器同字段）', async () => {
+    respondWith(accepted(), jsonResponse(200, doneResult()));
+    await generateDshImage(conn(), { ...VALUES, scene: '', revision: '换成雨夜', regenerate: true });
+    const body = JSON.parse(String((fetchMock.mock.calls[0] as [string, RequestInit])[1].body)) as Record<string, unknown>;
+    expect(body.regenerate).toBe(true);
+    expect(body.revision).toBe('换成雨夜');
+    expect(body.scene).toBeUndefined();
+  });
+
+  it('重绘时即使调用方带了 scene / story 也不发：会话消息只留改稿要求 / 原样重出', async () => {
+    respondWith(accepted(), jsonResponse(200, doneResult()));
+    await generateDshImage(conn(), { ...VALUES, story: '前情', regenerate: true });
+    const body = JSON.parse(String((fetchMock.mock.calls[0] as [string, RequestInit])[1].body)) as Record<string, unknown>;
+    expect(body.regenerate).toBe(true);
+    expect(body.scene).toBeUndefined();
+    expect(body.story).toBeUndefined();
+  });
+
+  it('首发（不带 regenerate）照旧带 scene，且不发 regenerate 字段', async () => {
+    respondWith(accepted(), jsonResponse(200, doneResult()));
+    await generateDshImage(conn(), VALUES);
+    const body = JSON.parse(String((fetchMock.mock.calls[0] as [string, RequestInit])[1].body)) as Record<string, unknown>;
+    expect(body.regenerate).toBeUndefined();
+    expect(body.scene).toBe(VALUES.scene);
+  });
 });
 
 describe('autoCast（自动认角色，协议 §3.1 / 2.14.0）', () => {
